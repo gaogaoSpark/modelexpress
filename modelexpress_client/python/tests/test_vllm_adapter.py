@@ -5,16 +5,24 @@
 
 import sys
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
+import torch.nn as nn
+import pytest
 
+from modelexpress.types import TensorDescriptor
+from modelexpress.types import ManifestMismatchError
+from modelexpress.load_strategy.context import LoadResult
 from modelexpress.engines.vllm.adapter import (
+    RDMA_TRANSFER_TENSORS_KEY,
     VllmAdapter,
+    _build_humming_transfer_tensors_from_manifest,
     _get_vllm_device_id,
     _get_vllm_worker_rank,
     build_vllm_load_context,
 )
+from modelexpress.metadata.publish import build_source_identity
 
 
 def _vllm_config(*, rank: int, tp_size: int, pp_size: int):
@@ -87,6 +95,244 @@ def test_vllm_is_cuda_alike_uses_current_platform(monkeypatch):
     adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
 
     assert adapter.is_cuda_alike() is True
+
+
+def test_prepare_rdma_target_preserves_extra_config_for_dummy_loader(monkeypatch):
+    captured = {}
+
+    class DummyModelLoader:
+        def __init__(self, load_config):
+            captured["load_config"] = load_config
+
+        def load_weights(self, model, model_config):
+            captured["model"] = model
+            captured["model_config"] = model_config
+
+    fake_dummy_loader = SimpleNamespace(DummyModelLoader=DummyModelLoader)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.model_executor.model_loader.dummy_loader",
+        fake_dummy_loader,
+    )
+
+    vllm_config = _context_config(load_device="cpu")
+    vllm_config.load_config.model_loader_extra_config = {"concurrency": 4}
+    model_config = _model_config()
+    adapter = VllmAdapter(vllm_config, model_config)
+    model = MagicMock()
+
+    result = adapter.prepare_rdma_target(LoadResult(value=model, model=model))
+
+    assert result.model is model
+    assert captured["model"] is model
+    assert captured["model_config"] is model_config
+    dummy_config = captured["load_config"]
+    assert dummy_config.load_format == "dummy"
+    assert dummy_config.model_loader_extra_config == {"concurrency": 4}
+    assert vllm_config.load_config.model_loader_extra_config == {"concurrency": 4}
+
+
+def test_prepare_rdma_target_preserves_quantization_extra_config(monkeypatch):
+    captured = {}
+
+    class DummyModelLoader:
+        def __init__(self, load_config):
+            captured["load_config"] = load_config
+
+        def load_weights(self, model, model_config):
+            pass
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.model_executor.model_loader.dummy_loader",
+        SimpleNamespace(DummyModelLoader=DummyModelLoader),
+    )
+
+    extra_config = {
+        "quantization": "humming",
+        "humming": {"group_size": 128},
+    }
+    vllm_config = _context_config(load_device="cpu")
+    vllm_config.load_config.model_loader_extra_config = extra_config
+
+    adapter = VllmAdapter(vllm_config, _model_config())
+    model = MagicMock()
+
+    adapter.prepare_rdma_target(LoadResult(value=model, model=model))
+
+    dummy_config = captured["load_config"]
+    assert dummy_config.load_format == "dummy"
+    assert dummy_config.model_loader_extra_config == extra_config
+
+
+def test_build_source_identity_includes_quantization_extra_config():
+    extra_config = {
+        "quantization": "humming",
+        "humming": {"group_size": 128},
+    }
+    vllm_config = _context_config(load_device="cpu")
+    vllm_config.load_config.model_loader_extra_config = extra_config
+    model_config = _model_config()
+    model_config.quantization = "humming"
+
+    identity = build_source_identity(vllm_config, model_config)
+
+    assert identity.quantization == "humming"
+    assert identity.extra_parameters["mx_manifest_schema_version"] == "2"
+    assert identity.extra_parameters["mx_tensor_discovery_version"] == "2"
+    assert (
+        identity.extra_parameters["vllm_model_loader_extra_config"]
+        == '{"humming":{"group_size":128},"quantization":"humming"}'
+    )
+
+
+def test_humming_manifest_prepare_builds_parameter_transfer_view():
+    model = nn.Module()
+    model.proj = nn.Linear(4, 4, bias=False)
+    original_weight = model.proj.weight
+    original_shape = tuple(model.proj.weight.shape)
+    original_nbytes = model.proj.weight.numel() * model.proj.weight.element_size()
+    desc = TensorDescriptor(
+        name="proj.weight",
+        addr=0,
+        size=8,
+        device_id=0,
+        dtype="uint8",
+        shape=[8],
+        stride=[1],
+        storage_offset=0,
+        storage_nbytes=8,
+        layout_kind="contiguous",
+        original_shape=[4, 4],
+        original_dtype="torch.float32",
+        original_nbytes=original_nbytes,
+    )
+
+    transfer_tensors = _build_humming_transfer_tensors_from_manifest(
+        model, [desc], torch.device("cpu"),
+    )
+
+    transfer_view = transfer_tensors["proj.weight"]
+    assert transfer_view.dtype == torch.uint8
+    assert transfer_view.numel() == 8
+    assert transfer_view.data_ptr() == original_weight.data_ptr()
+    assert model.proj.weight is original_weight
+    assert tuple(model.proj.weight.shape) == original_shape
+
+
+def test_humming_manifest_prepare_builds_buffer_transfer_view():
+    model = nn.Module()
+    model.block = nn.Module()
+    model.block.register_buffer("packed", torch.empty(4, dtype=torch.float32))
+    original_buffer = model.block.packed
+    original_nbytes = model.block.packed.numel() * model.block.packed.element_size()
+    desc = TensorDescriptor(
+        name="block.packed",
+        addr=0,
+        size=4,
+        device_id=0,
+        dtype="uint8",
+        shape=[4],
+        stride=[1],
+        storage_offset=0,
+        storage_nbytes=4,
+        layout_kind="contiguous",
+        original_nbytes=original_nbytes,
+    )
+
+    transfer_tensors = _build_humming_transfer_tensors_from_manifest(
+        model, [desc], torch.device("cpu"),
+    )
+
+    transfer_view = transfer_tensors["block.packed"]
+    assert transfer_view.dtype == torch.uint8
+    assert transfer_view.numel() == 4
+    assert transfer_view.data_ptr() == original_buffer.data_ptr()
+    assert model.block.packed is original_buffer
+
+
+def test_humming_manifest_prepare_rejects_original_size_mismatch():
+    model = nn.Module()
+    model.proj = nn.Linear(4, 4, bias=False)
+    desc = TensorDescriptor(
+        name="proj.weight",
+        addr=0,
+        size=8,
+        device_id=0,
+        dtype="uint8",
+        shape=[8],
+        stride=[1],
+        storage_offset=0,
+        storage_nbytes=8,
+        layout_kind="contiguous",
+        original_nbytes=123,
+    )
+
+    with pytest.raises(ManifestMismatchError, match="original_nbytes"):
+        _build_humming_transfer_tensors_from_manifest(model, [desc], torch.device("cpu"))
+
+
+def test_prepare_rdma_target_from_manifest_humming_sets_transfer_views():
+    vllm_config = _context_config(load_device="cpu")
+    model_config = _model_config()
+    model_config.quantization = "humming"
+    adapter = VllmAdapter(vllm_config, model_config)
+    model = nn.Module()
+    model.proj = nn.Linear(4, 4, bias=False)
+    original_weight = model.proj.weight
+    desc = TensorDescriptor(
+        name="proj.weight",
+        addr=0,
+        size=8,
+        device_id=0,
+        dtype="uint8",
+        shape=[8],
+        stride=[1],
+        storage_offset=0,
+        storage_nbytes=8,
+        layout_kind="contiguous",
+        original_nbytes=original_weight.numel() * original_weight.element_size(),
+    )
+
+    result = adapter.prepare_rdma_target_from_manifest(
+        LoadResult(value=model, model=model), [desc],
+    )
+
+    transfer_tensors = result.metadata[RDMA_TRANSFER_TENSORS_KEY]
+    assert adapter.discover_tensors(result) is transfer_tensors
+    assert transfer_tensors["proj.weight"].numel() == 8
+    assert transfer_tensors["proj.weight"].data_ptr() == original_weight.data_ptr()
+    assert model.proj.weight is original_weight
+
+
+def test_prepare_rdma_target_from_manifest_non_humming_is_noop():
+    vllm_config = _context_config(load_device="cpu")
+    model_config = _model_config()
+    model_config.quantization = None
+    adapter = VllmAdapter(vllm_config, model_config)
+    model = nn.Module()
+    model.proj = nn.Linear(4, 4, bias=False)
+    original_weight = model.proj.weight
+    desc = TensorDescriptor(
+        name="proj.weight",
+        addr=0,
+        size=8,
+        device_id=0,
+        dtype="uint8",
+        shape=[8],
+        stride=[1],
+        storage_offset=0,
+        storage_nbytes=8,
+        layout_kind="contiguous",
+        original_nbytes=original_weight.numel() * original_weight.element_size(),
+    )
+
+    result = adapter.prepare_rdma_target_from_manifest(
+        LoadResult(value=model, model=model), [desc],
+    )
+
+    assert result.model is model
+    assert model.proj.weight is original_weight
 
 
 def test_build_vllm_load_context_uses_current_platform_for_bare_cuda(monkeypatch):

@@ -6,12 +6,124 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import contextmanager
 
 import torch
 import torch.nn as nn
 
 logger = logging.getLogger("modelexpress.tensor_utils")
+
+
+def _debug_tensor_patterns() -> list[str]:
+    raw = os.environ.get("MX_DEBUG_TENSOR_NAME", "").strip()
+    if not raw:
+        return []
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def debug_tensor_enabled(name: str) -> bool:
+    """Return whether verbose manifest logging is enabled for this tensor."""
+    patterns = _debug_tensor_patterns()
+    return any(pattern in name for pattern in patterns)
+
+
+def tensor_debug_summary(name: str, tensor: torch.Tensor) -> str:
+    """Build a compact layout summary for manifest mismatch diagnostics."""
+    try:
+        storage_nbytes = tensor.untyped_storage().nbytes()
+    except Exception as e:
+        storage_nbytes = f"err:{e}"
+    try:
+        stride = list(tensor.stride())
+    except Exception as e:
+        stride = f"err:{e}"
+    try:
+        storage_offset = tensor.storage_offset()
+    except Exception as e:
+        storage_offset = f"err:{e}"
+    return (
+        f"name={name!r} shape={list(tensor.shape)} dtype={tensor.dtype} "
+        f"numel={tensor.numel()} element_size={tensor.element_size()} "
+        f"nbytes={tensor.numel() * tensor.element_size()} "
+        f"is_contiguous={tensor.is_contiguous()} stride={stride} "
+        f"storage_offset={storage_offset} storage_nbytes={storage_nbytes} "
+        f"data_ptr=0x{tensor.data_ptr():x}"
+    )
+
+
+def tensor_descriptor_layout(tensor: torch.Tensor, layout_kind: str = "") -> dict[str, object]:
+    """Return optional manifest fields that describe tensor layout."""
+    try:
+        storage_nbytes = int(tensor.untyped_storage().nbytes())
+    except Exception:
+        storage_nbytes = int(tensor.numel() * tensor.element_size())
+    layout = {
+        "shape": [int(dim) for dim in tensor.shape],
+        "stride": [int(dim) for dim in tensor.stride()],
+        "storage_offset": int(tensor.storage_offset()),
+        "storage_nbytes": storage_nbytes,
+        "layout_kind": layout_kind or ("contiguous" if tensor.is_contiguous() else "view"),
+    }
+    layout.update(tensor_original_layout(tensor))
+    return layout
+
+
+def tensor_original_layout(tensor: torch.Tensor) -> dict[str, object]:
+    """Best-effort original pre-quantization layout metadata.
+
+    Quantization implementations may attach framework-specific attributes to
+    tensors. ModelExpress treats these as optional diagnostics/compatibility
+    hints; empty/zero means unknown and callers must still verify the final
+    registered layout before RDMA.
+    """
+    original_shape = _first_attr(tensor, (
+        "mx_original_shape",
+        "original_shape",
+        "_original_shape",
+        "input_shape",
+        "logical_shape",
+    ))
+    original_dtype = _first_attr(tensor, (
+        "mx_original_dtype",
+        "original_dtype",
+        "_original_dtype",
+        "input_dtype",
+        "logical_dtype",
+    ))
+    original_nbytes = _first_attr(tensor, (
+        "mx_original_nbytes",
+        "original_nbytes",
+        "_original_nbytes",
+        "input_nbytes",
+        "logical_nbytes",
+    ))
+
+    shape_list: list[int] = []
+    if original_shape is not None:
+        try:
+            shape_list = [int(dim) for dim in original_shape]
+        except TypeError:
+            shape_list = []
+
+    dtype_str = "" if original_dtype is None else str(original_dtype)
+    try:
+        nbytes = int(original_nbytes or 0)
+    except (TypeError, ValueError):
+        nbytes = 0
+
+    return {
+        "original_shape": shape_list,
+        "original_dtype": dtype_str,
+        "original_nbytes": nbytes,
+    }
+
+
+def _first_attr(obj: object, names: tuple[str, ...]) -> object | None:
+    for name in names:
+        if hasattr(obj, name):
+            return getattr(obj, name)
+    return None
 
 
 def safe_checksum(tensor: torch.Tensor) -> str:
@@ -248,7 +360,13 @@ def collect_module_tensors(model: nn.Module) -> dict[str, torch.Tensor]:
     skipped_duplicate = 0
     for name, tensor, _tensor_type in iter_module_tensors(model):
         t = tensor.data if hasattr(tensor, "data") else tensor
-
+        if not t.is_cuda or t.numel() == 0 or t.data_ptr() == 0:
+            logger.debug(
+                "Skipping non-RDMA tensor '%s' "
+                "(is_cuda=%s, numel=%s, data_ptr=0x%x)",
+                name, t.is_cuda, t.numel(), t.data_ptr(),
+            )
+            continue
         if t.is_contiguous():
             ptr = t.data_ptr()
             if ptr in seen_ptrs:
@@ -257,6 +375,8 @@ def collect_module_tensors(model: nn.Module) -> dict[str, torch.Tensor]:
                 continue
             seen_ptrs.add(ptr)
             tensors[name] = t
+            if debug_tensor_enabled(name):
+                logger.warning("Collected manifest tensor: %s", tensor_debug_summary(name, t))
         else:
             sv = storage_view(t)
             ptr = sv.data_ptr()
@@ -264,7 +384,14 @@ def collect_module_tensors(model: nn.Module) -> dict[str, torch.Tensor]:
                 skipped_duplicate += 1
                 continue
             seen_ptrs.add(ptr)
-            tensors[f"{name}.__storage"] = sv
+            storage_name = f"{name}.__storage"
+            tensors[storage_name] = sv
+            if debug_tensor_enabled(name) or debug_tensor_enabled(storage_name):
+                logger.warning(
+                    "Collected non-contiguous manifest tensor: original=%s storage=%s",
+                    tensor_debug_summary(name, t),
+                    tensor_debug_summary(storage_name, sv),
+                )
             storage_view_count += 1
 
     if storage_view_count:

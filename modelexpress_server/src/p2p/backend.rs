@@ -127,6 +127,14 @@ pub struct TensorRecord {
     pub size: u64,
     pub device_id: u32,
     pub dtype: String,
+    pub shape: Vec<i64>,
+    pub stride: Vec<i64>,
+    pub storage_offset: i64,
+    pub storage_nbytes: u64,
+    pub layout_kind: String,
+    pub original_shape: Vec<i64>,
+    pub original_dtype: String,
+    pub original_nbytes: u64,
 }
 
 // Conversions from gRPC types
@@ -161,6 +169,14 @@ impl From<modelexpress_common::grpc::p2p::TensorDescriptor> for TensorRecord {
             size: desc.size,
             device_id: desc.device_id,
             dtype: desc.dtype,
+            shape: desc.shape,
+            stride: desc.stride,
+            storage_offset: desc.storage_offset,
+            storage_nbytes: desc.storage_nbytes,
+            layout_kind: desc.layout_kind,
+            original_shape: desc.original_shape,
+            original_dtype: desc.original_dtype,
+            original_nbytes: desc.original_nbytes,
         }
     }
 }
@@ -201,6 +217,14 @@ impl From<TensorRecord> for modelexpress_common::grpc::p2p::TensorDescriptor {
             size: record.size,
             device_id: record.device_id,
             dtype: record.dtype,
+            shape: record.shape,
+            stride: record.stride,
+            storage_offset: record.storage_offset,
+            storage_nbytes: record.storage_nbytes,
+            layout_kind: record.layout_kind,
+            original_shape: record.original_shape,
+            original_dtype: record.original_dtype,
+            original_nbytes: record.original_nbytes,
         }
     }
 }

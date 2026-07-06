@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+import gc
 import logging
 import os
 import uuid
@@ -18,9 +19,18 @@ from ...load_strategy.context import LoadContext, LoadResult
 from ...metadata.client_factory import create_metadata_client
 from ...metadata.publish import build_source_identity
 from ...rank_utils import get_global_rank
-from ...tensor_utils import adopt_hidden_tensors, capture_tensor_attrs, collect_module_tensors
+from ...tensor_utils import (
+    adopt_hidden_tensors,
+    capture_tensor_attrs,
+    collect_module_tensors,
+    debug_tensor_enabled,
+    tensor_debug_summary,
+)
+from ...types import ManifestMismatchError
 
 logger = logging.getLogger("modelexpress.engines.vllm.adapter")
+
+RDMA_TRANSFER_TENSORS_KEY = "rdma_transfer_tensors"
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -56,6 +66,9 @@ class VllmAdapter(EngineAdapter):
         return bool(current_platform.is_cuda_alike())
 
     def discover_tensors(self, result: LoadResult) -> dict[str, torch.Tensor]:
+        transfer_tensors = result.metadata.get(RDMA_TRANSFER_TENSORS_KEY)
+        if transfer_tensors is not None:
+            return transfer_tensors
         if result.model is None:
             raise RuntimeError("vLLM tensor discovery requires result.model")
         adopt_hidden_tensors(result.model)
@@ -77,6 +90,31 @@ class VllmAdapter(EngineAdapter):
 
     def before_rdma_receive(self, result: LoadResult) -> LoadResult:
         return self._process_weights_after_loading(result)
+
+    def prepare_rdma_target_from_manifest(
+        self,
+        result: LoadResult,
+        source_tensors,
+    ) -> LoadResult:
+        if result.model is None:
+            raise RuntimeError("vLLM RDMA target manifest preparation requires result.model")
+        if (self.model_config.quantization or "").lower() != "humming":
+            return result
+
+        transfer_tensors = _build_humming_transfer_tensors_from_manifest(
+            result.model,
+            source_tensors,
+            self.target_device,
+        )
+        if transfer_tensors:
+            result.metadata[RDMA_TRANSFER_TENSORS_KEY] = transfer_tensors
+            logger.warning(
+                "[Worker %s] Prepared %d humming RDMA transfer tensor views "
+                "from source manifest without replacing model tensors",
+                self.get_global_rank(),
+                len(transfer_tensors),
+            )
+        return result
 
     def apply_weight_iter(
         self,
@@ -131,11 +169,7 @@ class VllmAdapter(EngineAdapter):
     def reinit_for_retry(self, result: LoadResult) -> LoadResult:
         from vllm.model_executor.model_loader.utils import initialize_model
 
-        old_value = result.value
-        result.value = None
-        result.model = None
-        del old_value
-        torch.cuda.empty_cache()
+        self.release_failed_load(result)
         self._reset_compilation_state()
         logger.info(
             "[Worker %s] Re-initializing vLLM model after failed strategy",
@@ -147,6 +181,26 @@ class VllmAdapter(EngineAdapter):
                 model_config=self.model_config,
             )
         return LoadResult(value=model, model=model, publishable=result.publishable)
+
+    def release_failed_load(self, result: LoadResult) -> LoadResult:
+        old_value = result.value
+        old_model = result.model
+        result.value = None
+        result.model = None
+        del old_value
+        del old_model
+        gc.collect()
+        if torch.cuda.is_available():
+            try:
+                torch.cuda.synchronize(self.target_device)
+            except Exception as e:
+                logger.debug("CUDA synchronize during failed-load cleanup failed: %s", e)
+            torch.cuda.empty_cache()
+            try:
+                torch.cuda.ipc_collect()
+            except Exception as e:
+                logger.debug("CUDA IPC cleanup during failed-load cleanup failed: %s", e)
+        return LoadResult(value=None, model=None, publishable=result.publishable)
 
     def _process_weights_after_loading(self, result: LoadResult) -> LoadResult:
         if result.model is None:
@@ -170,13 +224,10 @@ class VllmAdapter(EngineAdapter):
 
     def _reset_compilation_state(self) -> None:
         compilation_config = self.vllm_config.compilation_config
-        # vLLM registers each attention / MLA / Mamba / FusedMoE layer into
-        # fields on vllm_config.compilation_config during initialize_model().
-        # Those fields live on the config object, not the model, so they survive
-        # del model and trip duplicate registration on the next initialize_model().
-        # Clear them so re-init starts from a clean slate. Audited against vLLM
-        # 0.17.1; other versions may add init=False fields that need similar
-        # treatment.
+        # vLLM registers attention / MLA / Mamba / FusedMoE layers into fields
+        # on vllm_config.compilation_config during initialize_model(). Those
+        # fields live on the config object, so they survive del model and trip
+        # duplicate registration on the next initialize_model().
         compilation_config.static_forward_context.clear()
         compilation_config.static_all_moe_layers.clear()
         compilation_config.enabled_custom_ops.clear()
@@ -190,6 +241,113 @@ class VllmAdapter(EngineAdapter):
             tp_size > 1
             and os.environ.get("MX_MS_DISTRIBUTED", "0").lower() in ("1", "true")
         )
+
+
+def _build_humming_transfer_tensors_from_manifest(
+    model: torch.nn.Module,
+    source_tensors,
+    target_device: torch.device,
+) -> dict[str, torch.Tensor]:
+    modules = dict(model.named_modules())
+    transfer_tensors: dict[str, torch.Tensor] = {}
+
+    for desc in source_tensors:
+        if desc.name.endswith(".__storage"):
+            continue
+        module_name, _, leaf = desc.name.rpartition(".")
+        module = modules.get(module_name) if module_name else model
+        if module is None or not leaf:
+            continue
+
+        old_tensor = None
+        is_parameter = leaf in module._parameters and module._parameters[leaf] is not None
+        is_buffer = leaf in module._buffers and module._buffers[leaf] is not None
+        if is_parameter:
+            old_tensor = module._parameters[leaf].data
+        elif is_buffer:
+            old_tensor = module._buffers[leaf]
+        else:
+            continue
+
+        old_nbytes = old_tensor.numel() * old_tensor.element_size()
+        if debug_tensor_enabled(desc.name):
+            logger.warning(
+                "Humming RDMA manifest prepare: source=(name=%r size=%d "
+                "dtype=%r shape=%s stride=%s storage_offset=%d "
+                "storage_nbytes=%d layout_kind=%r original_shape=%s "
+                "original_dtype=%r original_nbytes=%d) local=(%s)",
+                desc.name,
+                desc.size,
+                desc.dtype,
+                list(desc.shape or []),
+                list(desc.stride or []),
+                desc.storage_offset,
+                desc.storage_nbytes,
+                desc.layout_kind,
+                list(desc.original_shape or []),
+                desc.original_dtype,
+                desc.original_nbytes,
+                tensor_debug_summary(desc.name, old_tensor),
+            )
+        if old_nbytes == desc.size:
+            transfer_tensors[desc.name] = old_tensor
+            if debug_tensor_enabled(desc.name):
+                logger.warning(
+                    "Humming RDMA manifest prepare: using local tensor directly "
+                    "for %r because local nbytes matches source size (%d)",
+                    desc.name,
+                    desc.size,
+                )
+            continue
+        if desc.original_nbytes and old_nbytes != desc.original_nbytes:
+            raise ManifestMismatchError(
+                f"Cannot prepare humming RDMA tensor {desc.name!r}: "
+                f"source original_nbytes={desc.original_nbytes}, "
+                f"local current nbytes={old_nbytes}"
+            )
+
+        transfer_tensors[desc.name] = _byte_view_for_descriptor(old_tensor, desc)
+        if debug_tensor_enabled(desc.name):
+            view = transfer_tensors[desc.name]
+            logger.warning(
+                "Humming RDMA manifest prepare: using byte-view for %r "
+                "view=(%s) local_shape_preserved=%s local_dtype_preserved=%s",
+                desc.name,
+                tensor_debug_summary(desc.name, view),
+                list(old_tensor.shape),
+                old_tensor.dtype,
+            )
+
+    return transfer_tensors
+
+
+def _byte_view_for_descriptor(tensor: torch.Tensor, desc) -> torch.Tensor:
+    storage = tensor.untyped_storage()
+    try:
+        storage_nbytes = int(storage.nbytes())
+    except Exception:
+        storage_nbytes = tensor.numel() * tensor.element_size()
+    byte_offset = _tensor_storage_byte_offset(tensor)
+    available = storage_nbytes - byte_offset
+    if desc.size > available:
+        raise ManifestMismatchError(
+            f"Cannot prepare humming RDMA tensor {desc.name!r}: "
+            f"source expects {desc.size} bytes but local storage has only "
+            f"{available} bytes from tensor data_ptr"
+        )
+    return torch.empty(0, dtype=torch.uint8, device=tensor.device).set_(
+        storage,
+        byte_offset,
+        (int(desc.size),),
+        (1,),
+    )
+
+
+def _tensor_storage_byte_offset(tensor: torch.Tensor) -> int:
+    try:
+        return int(tensor.data_ptr() - tensor.untyped_storage().data_ptr())
+    except Exception:
+        return int(tensor.storage_offset() * tensor.element_size())
 
 
 def _set_load_config_extra_config(load_config, extra_config: dict) -> None:
