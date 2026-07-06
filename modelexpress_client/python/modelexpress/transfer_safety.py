@@ -63,9 +63,8 @@ def detect_model_features(model_config) -> dict[str, str]:
 def check_transfer_allowed(model_config) -> tuple[bool, str]:
     """Check if P2P weight transfer is allowed for this model.
 
-    No feature combination is currently blocked here. Quantization-specific
-    layout fixes, such as humming manifest-driven target preparation, live in
-    the engine adapter so non-humming paths remain unchanged.
+    No feature combination is currently blocked here. Target-side layout
+    compatibility is resolved from the source manifest in the engine adapter.
 
     Returns (allowed, reason).
     """
