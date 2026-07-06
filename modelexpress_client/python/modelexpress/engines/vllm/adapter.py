@@ -30,8 +30,6 @@ from ...types import ManifestMismatchError
 
 logger = logging.getLogger("modelexpress.engines.vllm.adapter")
 
-RDMA_TRANSFER_TENSORS_KEY = "rdma_transfer_tensors"
-
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
@@ -66,9 +64,6 @@ class VllmAdapter(EngineAdapter):
         return bool(current_platform.is_cuda_alike())
 
     def discover_tensors(self, result: LoadResult) -> dict[str, torch.Tensor]:
-        transfer_tensors = result.metadata.get(RDMA_TRANSFER_TENSORS_KEY)
-        if transfer_tensors is not None:
-            return transfer_tensors
         if result.model is None:
             raise RuntimeError("vLLM tensor discovery requires result.model")
         adopt_hidden_tensors(result.model)
@@ -98,21 +93,18 @@ class VllmAdapter(EngineAdapter):
     ) -> LoadResult:
         if result.model is None:
             raise RuntimeError("vLLM RDMA target manifest preparation requires result.model")
-        if (self.model_config.quantization or "").lower() != "humming":
-            return result
 
-        transfer_tensors = _build_humming_transfer_tensors_from_manifest(
+        replaced = _apply_source_manifest_tensor_structure(
             result.model,
             source_tensors,
             self.target_device,
         )
-        if transfer_tensors:
-            result.metadata[RDMA_TRANSFER_TENSORS_KEY] = transfer_tensors
-            logger.warning(
-                "[Worker %s] Prepared %d humming RDMA transfer tensor views "
-                "from source manifest without replacing model tensors",
+        if replaced:
+            logger.info(
+                "[Worker %s] Rebuilt %d RDMA target tensor structures "
+                "from source manifest before registration",
                 self.get_global_rank(),
-                len(transfer_tensors),
+                replaced,
             )
         return result
 
@@ -243,13 +235,13 @@ class VllmAdapter(EngineAdapter):
         )
 
 
-def _build_humming_transfer_tensors_from_manifest(
+def _apply_source_manifest_tensor_structure(
     model: torch.nn.Module,
     source_tensors,
     target_device: torch.device,
-) -> dict[str, torch.Tensor]:
+) -> int:
     modules = dict(model.named_modules())
-    transfer_tensors: dict[str, torch.Tensor] = {}
+    replaced = 0
 
     for desc in source_tensors:
         if desc.name.endswith(".__storage"):
@@ -269,10 +261,9 @@ def _build_humming_transfer_tensors_from_manifest(
         else:
             continue
 
-        old_nbytes = old_tensor.numel() * old_tensor.element_size()
         if debug_tensor_enabled(desc.name):
             logger.warning(
-                "Humming RDMA manifest prepare: source=(name=%r size=%d "
+                "Source-manifest target prepare: source=(name=%r size=%d "
                 "dtype=%r shape=%s stride=%s storage_offset=%d "
                 "storage_nbytes=%d layout_kind=%r original_shape=%s "
                 "original_dtype=%r original_nbytes=%d) local=(%s)",
@@ -289,11 +280,12 @@ def _build_humming_transfer_tensors_from_manifest(
                 desc.original_nbytes,
                 tensor_debug_summary(desc.name, old_tensor),
             )
+
+        old_nbytes = old_tensor.numel() * old_tensor.element_size()
         if old_nbytes == desc.size:
-            transfer_tensors[desc.name] = old_tensor
             if debug_tensor_enabled(desc.name):
                 logger.warning(
-                    "Humming RDMA manifest prepare: using local tensor directly "
+                    "Source-manifest target prepare: keeping local tensor "
                     "for %r because local nbytes matches source size (%d)",
                     desc.name,
                     desc.size,
@@ -301,53 +293,70 @@ def _build_humming_transfer_tensors_from_manifest(
             continue
         if desc.original_nbytes and old_nbytes != desc.original_nbytes:
             raise ManifestMismatchError(
-                f"Cannot prepare humming RDMA tensor {desc.name!r}: "
+                f"Cannot prepare RDMA target tensor {desc.name!r}: "
                 f"source original_nbytes={desc.original_nbytes}, "
                 f"local current nbytes={old_nbytes}"
             )
 
-        transfer_tensors[desc.name] = _byte_view_for_descriptor(old_tensor, desc)
+        new_tensor = _empty_tensor_from_manifest_descriptor(desc, target_device)
+        if is_parameter:
+            old_requires_grad = bool(module._parameters[leaf].requires_grad)
+            requires_grad = old_requires_grad and (
+                new_tensor.is_floating_point() or new_tensor.is_complex()
+            )
+            module._parameters[leaf] = torch.nn.Parameter(
+                new_tensor,
+                requires_grad=requires_grad,
+            )
+        else:
+            module._buffers[leaf] = new_tensor
+        replaced += 1
+
         if debug_tensor_enabled(desc.name):
-            view = transfer_tensors[desc.name]
             logger.warning(
-                "Humming RDMA manifest prepare: using byte-view for %r "
-                "view=(%s) local_shape_preserved=%s local_dtype_preserved=%s",
+                "Source-manifest target prepare: rebuilt %r as (%s)",
                 desc.name,
-                tensor_debug_summary(desc.name, view),
-                list(old_tensor.shape),
-                old_tensor.dtype,
+                tensor_debug_summary(desc.name, new_tensor),
             )
 
-    return transfer_tensors
+    return replaced
 
 
-def _byte_view_for_descriptor(tensor: torch.Tensor, desc) -> torch.Tensor:
-    storage = tensor.untyped_storage()
-    try:
-        storage_nbytes = int(storage.nbytes())
-    except Exception:
-        storage_nbytes = tensor.numel() * tensor.element_size()
-    byte_offset = _tensor_storage_byte_offset(tensor)
-    available = storage_nbytes - byte_offset
-    if desc.size > available:
+def _empty_tensor_from_manifest_descriptor(desc, target_device: torch.device) -> torch.Tensor:
+    layout_kind = str(getattr(desc, "layout_kind", ""))
+    if layout_kind not in ("", "contiguous"):
         raise ManifestMismatchError(
-            f"Cannot prepare humming RDMA tensor {desc.name!r}: "
-            f"source expects {desc.size} bytes but local storage has only "
-            f"{available} bytes from tensor data_ptr"
+            f"Cannot rebuild RDMA target tensor {desc.name!r}: "
+            f"unsupported layout_kind={layout_kind!r}"
         )
-    return torch.empty(0, dtype=torch.uint8, device=tensor.device).set_(
-        storage,
-        byte_offset,
-        (int(desc.size),),
-        (1,),
-    )
+    if getattr(desc, "storage_offset", 0):
+        raise ManifestMismatchError(
+            f"Cannot rebuild RDMA target tensor {desc.name!r}: "
+            f"unsupported storage_offset={desc.storage_offset}"
+        )
+    shape = [int(dim) for dim in (desc.shape or [])]
+    if not shape:
+        raise ManifestMismatchError(
+            f"Cannot rebuild RDMA target tensor {desc.name!r}: missing shape"
+        )
+    dtype = _torch_dtype_from_manifest(desc.dtype)
+    tensor = torch.empty(shape, dtype=dtype, device=target_device)
+    nbytes = tensor.numel() * tensor.element_size()
+    if nbytes != desc.size:
+        raise ManifestMismatchError(
+            f"Cannot rebuild RDMA target tensor {desc.name!r}: "
+            f"manifest shape/dtype create {nbytes} bytes, source expects "
+            f"{desc.size} bytes"
+        )
+    return tensor
 
 
-def _tensor_storage_byte_offset(tensor: torch.Tensor) -> int:
-    try:
-        return int(tensor.data_ptr() - tensor.untyped_storage().data_ptr())
-    except Exception:
-        return int(tensor.storage_offset() * tensor.element_size())
+def _torch_dtype_from_manifest(dtype: str) -> torch.dtype:
+    normalized = str(dtype).replace("torch.", "")
+    torch_dtype = getattr(torch, normalized, None)
+    if not isinstance(torch_dtype, torch.dtype):
+        raise ManifestMismatchError(f"Unsupported tensor dtype in manifest: {dtype!r}")
+    return torch_dtype
 
 
 def _set_load_config_extra_config(load_config, extra_config: dict) -> None:

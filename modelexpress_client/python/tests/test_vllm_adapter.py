@@ -15,9 +15,8 @@ from modelexpress.types import TensorDescriptor
 from modelexpress.types import ManifestMismatchError
 from modelexpress.load_strategy.context import LoadResult
 from modelexpress.engines.vllm.adapter import (
-    RDMA_TRANSFER_TENSORS_KEY,
     VllmAdapter,
-    _build_humming_transfer_tensors_from_manifest,
+    _apply_source_manifest_tensor_structure,
     _get_vllm_device_id,
     _get_vllm_worker_rank,
     build_vllm_load_context,
@@ -186,11 +185,10 @@ def test_build_source_identity_includes_quantization_extra_config():
     )
 
 
-def test_humming_manifest_prepare_builds_parameter_transfer_view():
+def test_source_manifest_prepare_rebuilds_parameter_structure():
     model = nn.Module()
     model.proj = nn.Linear(4, 4, bias=False)
     original_weight = model.proj.weight
-    original_shape = tuple(model.proj.weight.shape)
     original_nbytes = model.proj.weight.numel() * model.proj.weight.element_size()
     desc = TensorDescriptor(
         name="proj.weight",
@@ -208,19 +206,18 @@ def test_humming_manifest_prepare_builds_parameter_transfer_view():
         original_nbytes=original_nbytes,
     )
 
-    transfer_tensors = _build_humming_transfer_tensors_from_manifest(
+    replaced = _apply_source_manifest_tensor_structure(
         model, [desc], torch.device("cpu"),
     )
 
-    transfer_view = transfer_tensors["proj.weight"]
-    assert transfer_view.dtype == torch.uint8
-    assert transfer_view.numel() == 8
-    assert transfer_view.data_ptr() == original_weight.data_ptr()
-    assert model.proj.weight is original_weight
-    assert tuple(model.proj.weight.shape) == original_shape
+    assert replaced == 1
+    assert model.proj.weight is not original_weight
+    assert model.proj.weight.shape == torch.Size([8])
+    assert model.proj.weight.dtype == torch.uint8
+    assert model.proj.weight.requires_grad is False
 
 
-def test_humming_manifest_prepare_builds_buffer_transfer_view():
+def test_source_manifest_prepare_rebuilds_buffer_structure():
     model = nn.Module()
     model.block = nn.Module()
     model.block.register_buffer("packed", torch.empty(4, dtype=torch.float32))
@@ -240,18 +237,17 @@ def test_humming_manifest_prepare_builds_buffer_transfer_view():
         original_nbytes=original_nbytes,
     )
 
-    transfer_tensors = _build_humming_transfer_tensors_from_manifest(
+    replaced = _apply_source_manifest_tensor_structure(
         model, [desc], torch.device("cpu"),
     )
 
-    transfer_view = transfer_tensors["block.packed"]
-    assert transfer_view.dtype == torch.uint8
-    assert transfer_view.numel() == 4
-    assert transfer_view.data_ptr() == original_buffer.data_ptr()
-    assert model.block.packed is original_buffer
+    assert replaced == 1
+    assert model.block.packed is not original_buffer
+    assert model.block.packed.shape == torch.Size([4])
+    assert model.block.packed.dtype == torch.uint8
 
 
-def test_humming_manifest_prepare_rejects_original_size_mismatch():
+def test_source_manifest_prepare_rejects_original_size_mismatch():
     model = nn.Module()
     model.proj = nn.Linear(4, 4, bias=False)
     desc = TensorDescriptor(
@@ -269,13 +265,13 @@ def test_humming_manifest_prepare_rejects_original_size_mismatch():
     )
 
     with pytest.raises(ManifestMismatchError, match="original_nbytes"):
-        _build_humming_transfer_tensors_from_manifest(model, [desc], torch.device("cpu"))
+        _apply_source_manifest_tensor_structure(model, [desc], torch.device("cpu"))
 
 
-def test_prepare_rdma_target_from_manifest_humming_sets_transfer_views():
+def test_prepare_rdma_target_from_manifest_rebuilds_non_humming_structure():
     vllm_config = _context_config(load_device="cpu")
     model_config = _model_config()
-    model_config.quantization = "humming"
+    model_config.quantization = None
     adapter = VllmAdapter(vllm_config, model_config)
     model = nn.Module()
     model.proj = nn.Linear(4, 4, bias=False)
@@ -298,14 +294,13 @@ def test_prepare_rdma_target_from_manifest_humming_sets_transfer_views():
         LoadResult(value=model, model=model), [desc],
     )
 
-    transfer_tensors = result.metadata[RDMA_TRANSFER_TENSORS_KEY]
-    assert adapter.discover_tensors(result) is transfer_tensors
-    assert transfer_tensors["proj.weight"].numel() == 8
-    assert transfer_tensors["proj.weight"].data_ptr() == original_weight.data_ptr()
-    assert model.proj.weight is original_weight
+    assert result.model is model
+    assert model.proj.weight is not original_weight
+    assert model.proj.weight.shape == torch.Size([8])
+    assert model.proj.weight.dtype == torch.uint8
 
 
-def test_prepare_rdma_target_from_manifest_non_humming_is_noop():
+def test_prepare_rdma_target_from_manifest_keeps_matching_tensor():
     vllm_config = _context_config(load_device="cpu")
     model_config = _model_config()
     model_config.quantization = None
@@ -316,13 +311,13 @@ def test_prepare_rdma_target_from_manifest_non_humming_is_noop():
     desc = TensorDescriptor(
         name="proj.weight",
         addr=0,
-        size=8,
+        size=original_weight.numel() * original_weight.element_size(),
         device_id=0,
-        dtype="uint8",
-        shape=[8],
-        stride=[1],
+        dtype="torch.float32",
+        shape=[4, 4],
+        stride=[4, 1],
         storage_offset=0,
-        storage_nbytes=8,
+        storage_nbytes=original_weight.numel() * original_weight.element_size(),
         layout_kind="contiguous",
         original_nbytes=original_weight.numel() * original_weight.element_size(),
     )
