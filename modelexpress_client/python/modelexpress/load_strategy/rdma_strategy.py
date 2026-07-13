@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import os
 import random
+import socket
 import time
 
 import torch
@@ -110,6 +111,12 @@ class RdmaStrategy(LoadStrategy):
                 continue
 
             if source_worker is None:
+                continue
+            if self._is_local_worker_metadata(ctx, source_worker):
+                logger.info(
+                    f"[Worker {ctx.global_rank}] Skipping local stale RDMA "
+                    f"source worker {worker_id} ({source_worker.worker_grpc_endpoint or source_worker.metadata_endpoint})"
+                )
                 continue
 
             logger.info(
@@ -235,6 +242,30 @@ class RdmaStrategy(LoadStrategy):
         )
         return worker
 
+    @staticmethod
+    def _is_local_worker_metadata(ctx: LoadContext, worker) -> bool:
+        """Return true for metadata that points at this worker's fixed ports.
+
+        During source pod restart the central server can briefly retain READY
+        metadata from the previous process. The replacement process has the
+        same worker rank and fixed P2P ports, so without this guard it treats
+        its own stale endpoint as an RDMA source and falls into target retry.
+        """
+        grpc_base = int(os.environ.get("MX_WORKER_GRPC_PORT", "6555"))
+        metadata_base = int(os.environ.get("MX_METADATA_PORT", "5555"))
+        local_ports = {
+            grpc_base + ctx.device_id,
+            metadata_base + ctx.device_id,
+        }
+        local_hosts = _local_endpoint_hosts()
+        for endpoint in (
+            getattr(worker, "worker_grpc_endpoint", ""),
+            getattr(worker, "metadata_endpoint", ""),
+        ):
+            if _endpoint_matches(endpoint, local_hosts, local_ports):
+                return True
+        return False
+
     def _load_as_target(
         self,
         result: LoadResult,
@@ -351,6 +382,38 @@ class RdmaStrategy(LoadStrategy):
         logger.info(f"[Worker {ctx.global_rank}] [TIMING] Total receive time: {total_time:.2f}s")
 
 
+def _local_endpoint_hosts() -> set[str]:
+    hosts = {
+        value
+        for value in (
+            os.environ.get("MX_WORKER_HOST", ""),
+            os.environ.get("POD_IP", ""),
+            os.environ.get("NODE_IP", ""),
+        )
+        if value
+    }
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.connect(("8.8.8.8", 80))
+        host = sock.getsockname()[0]
+        sock.close()
+        if host and not host.startswith("127."):
+            hosts.add(host)
+    except Exception:
+        pass
+    return hosts
+
+
+def _endpoint_matches(endpoint: str, hosts: set[str], ports: set[int]) -> bool:
+    if not endpoint:
+        return False
+    try:
+        host, port_str = endpoint.rsplit(":", 1)
+        return host in hosts and int(port_str) in ports
+    except (TypeError, ValueError):
+        return False
+
+
 def _tensor_descriptor_from_proto(t) -> TensorDescriptor:
     return TensorDescriptor(
         name=t.name,
@@ -366,4 +429,10 @@ def _tensor_descriptor_from_proto(t) -> TensorDescriptor:
         original_shape=list(getattr(t, "original_shape", [])),
         original_dtype=getattr(t, "original_dtype", ""),
         original_nbytes=getattr(t, "original_nbytes", 0),
+        tensor_kind=getattr(t, "tensor_kind", ""),
+        owner_module=getattr(t, "owner_module", ""),
+        owner_class=getattr(t, "owner_class", ""),
+        quant_method=getattr(t, "quant_method", ""),
+        runtime_role=getattr(t, "runtime_role", ""),
+        replace_policy=getattr(t, "replace_policy", ""),
     )

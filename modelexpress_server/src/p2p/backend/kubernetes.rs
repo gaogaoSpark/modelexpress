@@ -77,6 +77,12 @@ impl KubernetesBackend {
                 original_shape: t.original_shape.clone(),
                 original_dtype: t.original_dtype.clone(),
                 original_nbytes: t.original_nbytes.to_string(),
+                tensor_kind: t.tensor_kind.clone(),
+                owner_module: t.owner_module.clone(),
+                owner_class: t.owner_class.clone(),
+                quant_method: t.quant_method.clone(),
+                runtime_role: t.runtime_role.clone(),
+                replace_policy: t.replace_policy.clone(),
             })
             .collect();
 
@@ -195,6 +201,12 @@ impl KubernetesBackend {
                     original_shape: t.original_shape,
                     original_dtype: t.original_dtype,
                     original_nbytes,
+                    tensor_kind: t.tensor_kind,
+                    owner_module: t.owner_module,
+                    owner_class: t.owner_class,
+                    quant_method: t.quant_method,
+                    runtime_role: t.runtime_role,
+                    replace_policy: t.replace_policy,
                 })
             })
             .collect::<MetadataResult<Vec<_>>>()?;

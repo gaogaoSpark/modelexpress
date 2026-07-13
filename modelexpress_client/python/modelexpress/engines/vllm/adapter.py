@@ -10,6 +10,7 @@ import gc
 import logging
 import os
 import uuid
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Iterator
 
 import torch
@@ -25,6 +26,11 @@ from ...tensor_utils import (
     collect_module_tensors,
     debug_tensor_enabled,
     tensor_debug_summary,
+)
+from ...quantization_providers import (
+    MANIFEST_TENSOR_OVERRIDES_ATTR,
+    SOURCE_MANIFEST_TENSOR_NAMES_ATTR,
+    get_quantization_provider,
 )
 from ...types import ManifestMismatchError
 
@@ -66,8 +72,13 @@ class VllmAdapter(EngineAdapter):
     def discover_tensors(self, result: LoadResult) -> dict[str, torch.Tensor]:
         if result.model is None:
             raise RuntimeError("vLLM tensor discovery requires result.model")
+        quantization = str(getattr(self.model_config, "quantization", "") or "")
+        self._quantization_provider().capture_from_model(result.model)
         adopt_hidden_tensors(result.model)
-        return collect_module_tensors(result.model)
+        return collect_module_tensors(
+            result.model,
+            quantization=quantization,
+        )
 
     def prepare_rdma_target(self, result: LoadResult) -> LoadResult:
         if result.model is None:
@@ -86,6 +97,9 @@ class VllmAdapter(EngineAdapter):
     def before_rdma_receive(self, result: LoadResult) -> LoadResult:
         return self._process_weights_after_loading(result)
 
+    def after_rdma_receive(self, result: LoadResult) -> LoadResult:
+        return self._refresh_attention_weights_after_rdma(result)
+
     def prepare_rdma_target_from_manifest(
         self,
         result: LoadResult,
@@ -98,6 +112,7 @@ class VllmAdapter(EngineAdapter):
             result.model,
             source_tensors,
             self.target_device,
+            provider=self._quantization_provider(),
         )
         if replaced:
             logger.info(
@@ -115,7 +130,11 @@ class VllmAdapter(EngineAdapter):
     ) -> LoadResult:
         if result.model is None:
             raise RuntimeError("vLLM weight iterator loading requires result.model")
-        result.model.load_weights(weights_iter)
+        provider = self._quantization_provider()
+        with provider.capture_during_load(enabled=provider.enabled(
+            str(getattr(self.model_config, "quantization", "") or ""),
+        )):
+            result.model.load_weights(weights_iter)
         return result
 
     def build_model_streamer_weight_iter(
@@ -149,7 +168,11 @@ class VllmAdapter(EngineAdapter):
         except AttributeError:
             object.__setattr__(disk_config, "load_format", "auto")
 
-        DefaultModelLoader(disk_config).load_weights(result.model, self.model_config)
+        provider = self._quantization_provider()
+        with provider.capture_during_load(enabled=provider.enabled(
+            str(getattr(self.model_config, "quantization", "") or ""),
+        )):
+            DefaultModelLoader(disk_config).load_weights(result.model, self.model_config)
         return result
 
     def after_weight_iter_load(self, result: LoadResult) -> LoadResult:
@@ -200,9 +223,31 @@ class VllmAdapter(EngineAdapter):
 
         from vllm.model_executor.model_loader.utils import process_weights_after_loading
 
-        with capture_tensor_attrs():
+        provider = self._quantization_provider()
+        with capture_tensor_attrs(), provider.capture_during_load(
+            enabled=provider.enabled(str(getattr(self.model_config, "quantization", "") or "")),
+        ):
             process_weights_after_loading(
                 result.model, self.model_config, self.target_device,
+            )
+        provider.capture_from_model(result.model)
+        return result
+
+    def _refresh_attention_weights_after_rdma(self, result: LoadResult) -> LoadResult:
+        if result.model is None:
+            raise RuntimeError("vLLM RDMA post-load refresh requires result.model")
+
+        refreshed = _refresh_vllm_attention_runtime_tensors(
+            result.model,
+            self.model_config,
+            self.target_device,
+        )
+        if refreshed:
+            logger.info(
+                "[Worker %s] Refreshed %d vLLM attention runtime tensor owner(s) "
+                "after RDMA receive",
+                self.get_global_rank(),
+                refreshed,
             )
         return result
 
@@ -213,6 +258,11 @@ class VllmAdapter(EngineAdapter):
             else self.load_config.device
         )
         return torch.device(load_device)
+
+    def _quantization_provider(self):
+        return get_quantization_provider(
+            str(getattr(self.model_config, "quantization", "") or "")
+        )
 
     def _reset_compilation_state(self) -> None:
         compilation_config = self.vllm_config.compilation_config
@@ -239,8 +289,16 @@ def _apply_source_manifest_tensor_structure(
     model: torch.nn.Module,
     source_tensors,
     target_device: torch.device,
+    provider=None,
 ) -> int:
+    if provider is None:
+        provider = get_quantization_provider("")
     modules = dict(model.named_modules())
+    setattr(
+        model,
+        SOURCE_MANIFEST_TENSOR_NAMES_ATTR,
+        {str(desc.name) for desc in source_tensors},
+    )
     replaced = 0
 
     for desc in source_tensors:
@@ -266,7 +324,9 @@ def _apply_source_manifest_tensor_structure(
                 "Source-manifest target prepare: source=(name=%r size=%d "
                 "dtype=%r shape=%s stride=%s storage_offset=%d "
                 "storage_nbytes=%d layout_kind=%r original_shape=%s "
-                "original_dtype=%r original_nbytes=%d) local=(%s)",
+                "original_dtype=%r original_nbytes=%d tensor_kind=%r "
+                "owner_module=%r owner_class=%r quant_method=%r "
+                "runtime_role=%r replace_policy=%r) local=(%s)",
                 desc.name,
                 desc.size,
                 desc.dtype,
@@ -278,6 +338,12 @@ def _apply_source_manifest_tensor_structure(
                 list(desc.original_shape or []),
                 desc.original_dtype,
                 desc.original_nbytes,
+                getattr(desc, "tensor_kind", ""),
+                getattr(desc, "owner_module", ""),
+                getattr(desc, "owner_class", ""),
+                getattr(desc, "quant_method", ""),
+                getattr(desc, "runtime_role", ""),
+                getattr(desc, "replace_policy", ""),
                 tensor_debug_summary(desc.name, old_tensor),
             )
 
@@ -291,6 +357,15 @@ def _apply_source_manifest_tensor_structure(
                     desc.size,
                 )
             continue
+        replace_policy = str(getattr(desc, "replace_policy", "") or "structural_replace")
+        if replace_policy != "structural_replace":
+            raise ManifestMismatchError(
+                f"Cannot prepare RDMA target tensor {desc.name!r}: "
+                f"source requires replace_policy={replace_policy!r} "
+                f"(quant_method={getattr(desc, 'quant_method', '')!r}, "
+                f"runtime_role={getattr(desc, 'runtime_role', '')!r}), "
+                f"but local current nbytes={old_nbytes} and source size={desc.size}"
+            )
         if desc.original_nbytes and old_nbytes != desc.original_nbytes:
             raise ManifestMismatchError(
                 f"Cannot prepare RDMA target tensor {desc.name!r}: "
@@ -310,6 +385,16 @@ def _apply_source_manifest_tensor_structure(
             )
         else:
             module._buffers[leaf] = new_tensor
+        provider.align_target_module_from_source(module, leaf, desc)
+        manifest_overrides = getattr(module, MANIFEST_TENSOR_OVERRIDES_ATTR, None)
+        if not isinstance(manifest_overrides, dict):
+            manifest_overrides = {}
+            setattr(module, MANIFEST_TENSOR_OVERRIDES_ATTR, manifest_overrides)
+        manifest_overrides[leaf] = (
+            str(getattr(desc, "runtime_role", "") or leaf),
+            str(getattr(desc, "replace_policy", "") or "structural_replace"),
+        )
+        provider.after_target_tensor_rebuilt(module, leaf, desc)
         replaced += 1
 
         if debug_tensor_enabled(desc.name):
@@ -321,6 +406,39 @@ def _apply_source_manifest_tensor_structure(
 
     return replaced
 
+
+def _refresh_vllm_attention_runtime_tensors(
+    model: torch.nn.Module,
+    model_config,
+    target_device: torch.device,
+) -> int:
+    try:
+        from vllm.model_executor.model_loader.utils import device_loading_context
+    except Exception:
+        device_loading_context = None
+
+    attention_class_names = {
+        "Attention",
+        "MLAAttention",
+        "MMEncoderAttention",
+    }
+    refreshed = 0
+    with capture_tensor_attrs():
+        for _, module in model.named_modules():
+            if type(module).__name__ not in attention_class_names:
+                continue
+            process_weights = getattr(module, "process_weights_after_loading", None)
+            if process_weights is None:
+                continue
+            context = (
+                device_loading_context(module, target_device)
+                if device_loading_context is not None
+                else nullcontext(module)
+            )
+            with context:
+                process_weights(model_config.dtype)
+            refreshed += 1
+    return refreshed
 
 def _empty_tensor_from_manifest_descriptor(desc, target_device: torch.device) -> torch.Tensor:
     layout_kind = str(getattr(desc, "layout_kind", ""))

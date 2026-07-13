@@ -127,6 +127,18 @@ struct TensorRecordJson {
     pub original_dtype: String,
     #[serde(default)]
     pub original_nbytes: u64,
+    #[serde(default)]
+    pub tensor_kind: String,
+    #[serde(default)]
+    pub owner_module: String,
+    #[serde(default)]
+    pub owner_class: String,
+    #[serde(default)]
+    pub quant_method: String,
+    #[serde(default)]
+    pub runtime_role: String,
+    #[serde(default)]
+    pub replace_policy: String,
 }
 
 fn serialize_u64_as_string<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
@@ -197,6 +209,12 @@ impl From<TensorRecord> for TensorRecordJson {
             original_shape: record.original_shape,
             original_dtype: record.original_dtype,
             original_nbytes: record.original_nbytes,
+            tensor_kind: record.tensor_kind,
+            owner_module: record.owner_module,
+            owner_class: record.owner_class,
+            quant_method: record.quant_method,
+            runtime_role: record.runtime_role,
+            replace_policy: record.replace_policy,
         }
     }
 }
@@ -217,6 +235,12 @@ impl From<TensorRecordJson> for TensorRecord {
             original_shape: json.original_shape,
             original_dtype: json.original_dtype,
             original_nbytes: json.original_nbytes,
+            tensor_kind: json.tensor_kind,
+            owner_module: json.owner_module,
+            owner_class: json.owner_class,
+            quant_method: json.quant_method,
+            runtime_role: json.runtime_role,
+            replace_policy: json.replace_policy,
         }
     }
 }
@@ -634,6 +658,7 @@ mod tests {
             original_shape: vec![4096, 4096],
             original_dtype: "bfloat16".to_string(),
             original_nbytes: 1_073_741_824,
+            ..Default::default()
         };
         let json_record = TensorRecordJson::from(record.clone());
         let json = serde_json::to_string(&json_record).expect("serialize");
@@ -703,6 +728,7 @@ mod tests {
                 original_shape: Vec::new(),
                 original_dtype: String::new(),
                 original_nbytes: 0,
+                ..Default::default()
             }],
             status: 2, // SOURCE_STATUS_READY
             updated_at: 1_700_000_000_000,

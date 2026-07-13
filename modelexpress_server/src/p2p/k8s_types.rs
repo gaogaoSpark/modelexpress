@@ -185,7 +185,7 @@ impl ModelMetadataStatus {
 }
 
 /// Tensor descriptor stored in ConfigMap
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct TensorDescriptorJson {
     pub name: String,
     /// Serialized as string to avoid precision loss
@@ -210,6 +210,18 @@ pub struct TensorDescriptorJson {
     pub original_dtype: String,
     #[serde(default)]
     pub original_nbytes: String,
+    #[serde(default)]
+    pub tensor_kind: String,
+    #[serde(default)]
+    pub owner_module: String,
+    #[serde(default)]
+    pub owner_class: String,
+    #[serde(default)]
+    pub quant_method: String,
+    #[serde(default)]
+    pub runtime_role: String,
+    #[serde(default)]
+    pub replace_policy: String,
 }
 
 /// Sanitize model name to be a valid Kubernetes resource name
@@ -318,6 +330,12 @@ mod tests {
             original_shape: vec![1024, 65536],
             original_dtype: "bfloat16".to_string(),
             original_nbytes: "134217728".to_string(),
+            tensor_kind: "parameter".to_string(),
+            owner_module: "model.layers.0".to_string(),
+            owner_class: "Linear".to_string(),
+            quant_method: "humming".to_string(),
+            runtime_role: "humming_packed_weight".to_string(),
+            replace_policy: "no_structural_replace".to_string(),
         };
 
         let json = serde_json::to_string(&original).expect("serialize");
@@ -358,6 +376,7 @@ mod tests {
             original_shape: Vec::new(),
             original_dtype: String::new(),
             original_nbytes: String::new(),
+            ..Default::default()
         };
 
         let json = serde_json::to_string(&desc).expect("serialize");

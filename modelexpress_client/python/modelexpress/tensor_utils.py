@@ -12,6 +12,16 @@ from contextlib import contextmanager
 import torch
 import torch.nn as nn
 
+from .quantization_providers import (
+    SOURCE_MANIFEST_TENSOR_NAMES_ATTR,
+    get_quantization_provider,
+)
+from .quantization_providers.humming import (
+    HUMMING_RUNTIME_TENSORS_ATTR,
+    capture_runtime_tensors as _provider_capture_humming_runtime_tensors,
+    capture_runtime_tensors_from_model as _provider_capture_humming_runtime_tensors_from_model,
+)
+
 logger = logging.getLogger("modelexpress.tensor_utils")
 
 
@@ -66,6 +76,7 @@ def tensor_descriptor_layout(tensor: torch.Tensor, layout_kind: str = "") -> dic
         "layout_kind": layout_kind or ("contiguous" if tensor.is_contiguous() else "view"),
     }
     layout.update(tensor_original_layout(tensor))
+    layout.update(tensor_runtime_metadata(tensor))
     return layout
 
 
@@ -119,11 +130,74 @@ def tensor_original_layout(tensor: torch.Tensor) -> dict[str, object]:
     }
 
 
+def tensor_runtime_metadata(tensor: torch.Tensor) -> dict[str, object]:
+    """Return optional runtime/quantization metadata attached during discovery."""
+    return {
+        "tensor_kind": str(getattr(tensor, "mx_tensor_kind", "") or ""),
+        "owner_module": str(getattr(tensor, "mx_owner_module", "") or ""),
+        "owner_class": str(getattr(tensor, "mx_owner_class", "") or ""),
+        "quant_method": str(getattr(tensor, "mx_quant_method", "") or ""),
+        "runtime_role": str(getattr(tensor, "mx_runtime_role", "") or ""),
+        "replace_policy": str(getattr(tensor, "mx_replace_policy", "") or ""),
+    }
+
+
 def _first_attr(obj: object, names: tuple[str, ...]) -> object | None:
     for name in names:
         if hasattr(obj, name):
             return getattr(obj, name)
     return None
+
+
+def _attach_runtime_metadata(
+    tensor: torch.Tensor,
+    *,
+    tensor_kind: str,
+    owner_module: str,
+    owner_class: str,
+    quant_method: str,
+    runtime_role: str,
+    replace_policy: str,
+) -> None:
+    tensor.mx_tensor_kind = tensor_kind
+    tensor.mx_owner_module = owner_module
+    tensor.mx_owner_class = owner_class
+    tensor.mx_quant_method = quant_method
+    tensor.mx_runtime_role = runtime_role
+    tensor.mx_replace_policy = replace_policy
+
+
+def _quant_method_name(module: nn.Module) -> str:
+    quant_method = getattr(module, "quant_method", None)
+    if quant_method is None:
+        return ""
+    cls = type(quant_method)
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
+def capture_humming_runtime_tensors_from_model(model: nn.Module) -> int:
+    """Best-effort local module pass after vLLM Humming post-load completes."""
+    return _provider_capture_humming_runtime_tensors_from_model(model)
+
+
+def _manifest_tensor_for_module_leaf(
+    module: nn.Module,
+    leaf: str,
+    tensor: torch.Tensor,
+    quantization: str = "",
+) -> tuple[torch.Tensor, str, str]:
+    runtime_role = leaf
+    replace_policy = "structural_replace"
+    provider = get_quantization_provider(quantization)
+    decision = provider.resolve_manifest_tensor(
+        module,
+        leaf,
+        tensor,
+        quantization=quantization,
+    )
+    if decision is None:
+        return tensor, runtime_role, replace_policy
+    return decision.tensor, decision.runtime_role, decision.replace_policy
 
 
 def safe_checksum(tensor: torch.Tensor) -> str:
@@ -188,6 +262,19 @@ def capture_tensor_attrs():
         nn.Module.__setattr__ = original_setattr
 
 
+@contextmanager
+def capture_humming_runtime_tensors(enabled: bool = True):
+    """Record Humming runtime tensors as they are attached to vLLM layers.
+
+    Humming's post-load path prepares kernel-ready packed tensors and writes
+    them with ``HummingLayerMethod.may_set_param``. ModelExpress needs those
+    final runtime tensors in the RDMA manifest, not the dense checkpoint
+    parameter that may still be visible as ``*.weight``.
+    """
+    with _provider_capture_humming_runtime_tensors(enabled=enabled):
+        yield
+
+
 def _find_hidden_cuda_tensors(
     obj: object, visited: set[int], depth: int = 0,
 ) -> list[tuple[str, torch.Tensor]]:
@@ -249,6 +336,8 @@ def adopt_hidden_tensors(model: nn.Module) -> int:
     adopted = 0
     for _module_name, module in model.named_modules():
         for attr_name in list(vars(module)):
+            if attr_name == HUMMING_RUNTIME_TENSORS_ATTR:
+                continue
             attr_val = getattr(module, attr_name, None)
             if attr_val is None:
                 continue
@@ -336,7 +425,11 @@ def storage_view(tensor: torch.Tensor) -> torch.Tensor:
     )
 
 
-def collect_module_tensors(model: nn.Module) -> dict[str, torch.Tensor]:
+def collect_module_tensors(
+    model: nn.Module,
+    *,
+    quantization: str = "",
+) -> dict[str, torch.Tensor]:
     """Collect all CUDA tensors from a module tree into a flat dict.
 
     Uses iter_module_tensors (named_parameters + named_buffers) to find
@@ -356,10 +449,46 @@ def collect_module_tensors(model: nn.Module) -> dict[str, torch.Tensor]:
     """
     tensors: dict[str, torch.Tensor] = {}
     seen_ptrs: set[int] = set()
+    modules = dict(model.named_modules())
+    allowed_names = getattr(model, SOURCE_MANIFEST_TENSOR_NAMES_ATTR, None)
+    if allowed_names is not None:
+        allowed_names = set(allowed_names)
+    provider = get_quantization_provider(quantization)
     storage_view_count = 0
     skipped_duplicate = 0
     for name, tensor, _tensor_type in iter_module_tensors(model):
+        if allowed_names is not None and (
+            name not in allowed_names and f"{name}.__storage" not in allowed_names
+        ):
+            logger.debug(
+                "Skipping tensor '%s' because it is absent from source RDMA manifest",
+                name,
+            )
+            continue
         t = tensor.data if hasattr(tensor, "data") else tensor
+        module_name, _, leaf = name.rpartition(".")
+        if provider.skip_manifest_tensor(name, leaf or name, _tensor_type):
+            logger.debug("Skipping runtime-only tensor '%s' from RDMA manifest", name)
+            continue
+        owner_module = module_name
+        owner = modules.get(module_name) if module_name else model
+        owner_class = type(owner).__name__ if owner is not None else ""
+        quant_method = _quant_method_name(owner) if owner is not None else ""
+        runtime_role = leaf or name
+        replace_policy = "structural_replace"
+        if owner is not None and leaf:
+            t, runtime_role, replace_policy = _manifest_tensor_for_module_leaf(
+                owner, leaf, t, quantization,
+            )
+        _attach_runtime_metadata(
+            t,
+            tensor_kind=_tensor_type,
+            owner_module=owner_module,
+            owner_class=owner_class,
+            quant_method=quant_method,
+            runtime_role=runtime_role,
+            replace_policy=replace_policy,
+        )
         if not t.is_cuda or t.numel() == 0 or t.data_ptr() == 0:
             logger.debug(
                 "Skipping non-RDMA tensor '%s' "
@@ -383,8 +512,15 @@ def collect_module_tensors(model: nn.Module) -> dict[str, torch.Tensor]:
             if ptr in seen_ptrs:
                 skipped_duplicate += 1
                 continue
-            seen_ptrs.add(ptr)
             storage_name = f"{name}.__storage"
+            if allowed_names is not None and storage_name not in allowed_names:
+                logger.debug(
+                    "Skipping storage tensor '%s' because it is absent from "
+                    "source RDMA manifest",
+                    storage_name,
+                )
+                continue
+            seen_ptrs.add(ptr)
             tensors[storage_name] = sv
             if debug_tensor_enabled(name) or debug_tensor_enabled(storage_name):
                 logger.warning(

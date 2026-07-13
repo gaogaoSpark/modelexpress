@@ -229,6 +229,7 @@ mod tests {
             original_shape: vec![1024, 1024],
             original_dtype: "bfloat16".to_string(),
             original_nbytes: 1024 * 1024 * 1024,
+            ..Default::default()
         };
 
         let record = TensorRecord::from(desc.clone());
@@ -368,6 +369,7 @@ mod tests {
                         original_shape: Vec::new(),
                         original_dtype: String::new(),
                         original_nbytes: 0,
+                        ..Default::default()
                     }],
                     status: SourceStatus::Ready as i32,
                     updated_at: 1234567890000,
@@ -392,6 +394,7 @@ mod tests {
                         original_shape: Vec::new(),
                         original_dtype: String::new(),
                         original_nbytes: 0,
+                        ..Default::default()
                     }],
                     status: SourceStatus::Ready as i32,
                     updated_at: 1234567890000,
